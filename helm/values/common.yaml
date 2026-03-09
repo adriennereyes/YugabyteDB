@@ -1,5 +1,9 @@
-# common.yaml — Shared YugabyteDB configuration across all environments
-# Environment-specific files (dev.yaml, prod.yaml) override these values.
+# common.yaml — Shared YugabyteDB configuration across all regions
+# Region-specific files (americas.yaml, eu.yaml, apac.yaml) override these values.
+#
+# Deploy each region with:
+#   helm install yb-<region> yugabytedb/yugabyte \
+#     -f common.yaml -f <region>.yaml -n yb-<region>
 
 Image:
   repository: yugabytedb/yugabyte
@@ -10,16 +14,16 @@ Image:
 # This matches on-prem deployments where external load balancers may not exist.
 enableLoadBalancer: false
 
-# Storage configuration
+# Storage configuration (defaults — overridden per region)
 storage:
   ephemeral: false
   master:
     count: 1
-    size: 5Gi
+    size: 10Gi
     storageClass: standard
   tserver:
     count: 1
-    size: 5Gi
+    size: 100Gi
     storageClass: standard
 
 # Disable TLS — keeping simple for now
@@ -37,18 +41,16 @@ authCredentials:
 preflight:
   skipAll: true
 
-# Production-grade gflags tuned for high-throughput workloads.
-# These values work on minikube but are designed for production use.
-# Adjust per your workload when deploying to real clusters.
+# Production-grade gflags tuned for geo-distributed deployment.
+# Placement-specific gflags (cloud, region, zone) are in per-region files.
 gflags:
   master:
     # Enable automatic tablet leader balancing across tservers
     enable_load_balancing: true
     # Log retention
     log_min_segments_to_retain: 2
-    # Allow creating tables even without enough tservers for the replication factor
-    # Useful for dev (RF=1 with 1 tserver)
-    allow_unsafe_replication_factor: true
+    # RF=5: 3 local replicas (leader preferred) + 1 in each remote region
+    replication_factor: 5
 
   tserver:
     # -- Sharding --

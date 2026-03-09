@@ -1,0 +1,58 @@
+# americas.yaml — Americas regional deployment
+# Serves US, Canada, Brazil
+#
+# Deploy with:
+#   helm install yb-americas yugabytedb/yugabyte \
+#     -f helm/values/common.yaml -f helm/values/americas.yaml \
+#     -n yb-americas --create-namespace
+#
+# This region's tservers host:
+#   - 3 leader replicas for US/CA/BR data (via americas_space tablespace)
+#   - 1 follower replica each for EU and APAC data (for cross-region reads)
+
+# 1 master, 3 tservers in this region
+# totalMasters = 3 (across all regions combined)
+replicas:
+  master: 1
+  tserver: 3
+  totalMasters: 3
+
+# Placement flags — tell YugabyteDB where these nodes are physically located
+# Used by tablespace placement rules to pin data to the correct region
+gflags:
+  master:
+    placement_cloud: onprem
+    placement_region: americas
+    placement_zone: us-east-1
+  tserver:
+    placement_cloud: onprem
+    placement_region: americas
+    placement_zone: us-east-1
+
+# Production resources
+# Tune for your hardware — these values assume dedicated nodes
+# with at least 8 CPU / 16Gi RAM per node
+resource:
+  master:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  tserver:
+    requests:
+      cpu: "4"
+      memory: "8Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+# Storage — size for expected data volume + retention period
+# At 30k alerts/30sec with RF=5 and 30-day retention: ~13TB total cluster
+# Per tserver in this region: ~1.5TB (own data) + ~0.5TB (remote followers)
+storage:
+  master:
+    size: 10Gi
+  tserver:
+    size: 100Gi
