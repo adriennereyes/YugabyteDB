@@ -1,0 +1,80 @@
+# common.yaml — Shared YugabyteDB configuration across all environments
+# Environment-specific files (dev.yaml, prod.yaml) override these values.
+
+Image:
+  repository: yugabytedb/yugabyte
+  tag: "2024.2.3.0-b37"
+  pullPolicy: IfNotPresent
+
+# Use ClusterIP services (not LoadBalancer) — traffic routes through NGINX Ingress.
+# This matches on-prem deployments where external load balancers may not exist.
+enableLoadBalancer: false
+
+# Storage configuration
+storage:
+  ephemeral: false
+  master:
+    count: 1
+    size: 5Gi
+    storageClass: standard
+  tserver:
+    count: 1
+    size: 5Gi
+    storageClass: standard
+
+# Disable TLS — keeping simple for now
+tls:
+  enabled: false
+
+# Disable authentication — keeping simple for now
+authCredentials:
+  ysql:
+    password: ""
+  ycql:
+    password: ""
+
+# Skip preflight checks — they fail on minikube (expected behavior)
+preflight:
+  skipAll: true
+
+# Production-grade gflags tuned for high-throughput workloads.
+# These values work on minikube but are designed for production use.
+# Adjust per your workload when deploying to real clusters.
+gflags:
+  master:
+    # Enable automatic tablet leader balancing across tservers
+    enable_load_balancing: true
+    # Log retention
+    log_min_segments_to_retain: 2
+    # Allow creating tables even without enough tservers for the replication factor
+    # Useful for dev (RF=1 with 1 tserver)
+    allow_unsafe_replication_factor: true
+
+  tserver:
+    # -- Sharding --
+    # Reduced from default 8. Better for small clusters.
+    # Increase to 8+ for clusters with many tservers and large datasets.
+    yb_num_shards_per_tserver: 2
+    ysql_num_shards_per_tserver: 2
+
+    # -- Connection handling --
+    # High connection limit for throughput. Default is 300.
+    ysql_max_connections: 300
+
+    # -- Isolation and correctness --
+    # Enable PostgreSQL-compatible read committed isolation level
+    yb_enable_read_committed_isolation: true
+    # Detect and break deadlocks automatically
+    enable_deadlock_detection: true
+
+    # -- Performance tuning --
+    # Throttle RocksDB compaction to reduce I/O spikes during heavy writes.
+    # 256 MB/s — adjust based on disk throughput.
+    rocksdb_compact_flush_rate_limit_bytes_per_sec: 256000000
+    # Auto-size RocksDB block cache based on available memory (-1 = auto).
+    # On production, set explicitly based on available RAM.
+    db_block_cache_size_bytes: -1
+
+    # -- Observability --
+    # Log queries that take longer than 1 second (in ms)
+    log_min_duration_statement: 1000

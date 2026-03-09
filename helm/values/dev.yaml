@@ -1,0 +1,37 @@
+# dev.yaml — Development environment (single-node, minimal resources)
+# Overrides common.yaml for local development on minikube (8GB machine).
+
+# Single-node deployment (no HA)
+replicas:
+  master: 1
+  tserver: 1
+  totalMasters: 1
+
+# Replication factor = 1 (no data redundancy in dev)
+gflags:
+  master:
+    replication_factor: 1
+
+# Minimal resource requests/limits to fit on constrained minikube
+resource:
+  master:
+    requests:
+      cpu: "0.3"
+      memory: "0.3Gi"
+    limits:
+      cpu: "0.5"
+      memory: "0.5Gi"
+  tserver:
+    requests:
+      cpu: "0.3"
+      memory: "0.3Gi"
+    limits:
+      cpu: "0.5"
+      memory: "0.5Gi"
+
+# Smaller storage for dev
+storage:
+  master:
+    size: 2Gi
+  tserver:
+    size: 2Gi

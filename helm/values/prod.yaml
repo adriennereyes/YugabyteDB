@@ -1,0 +1,43 @@
+# prod.yaml — Production environment (HA cluster, higher resources)
+# Overrides common.yaml for production-like deployments.
+# On minikube (8GB), run this environment alone (not alongside dev).
+# On real clusters, increase resource limits to match available hardware.
+
+# 3-node HA deployment
+replicas:
+  master: 3
+  tserver: 3
+  totalMasters: 3
+
+# Replication factor = 3 (data replicated across 3 tservers)
+gflags:
+  master:
+    replication_factor: 3
+
+# Production-grade resources (constrained for minikube)
+# For real clusters, increase significantly:
+#   master:  2 CPU / 4Gi
+#   tserver: 4 CPU / 8Gi (or more depending on workload)
+resource:
+  master:
+    requests:
+      cpu: "0.5"
+      memory: "0.5Gi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+  tserver:
+    requests:
+      cpu: "0.5"
+      memory: "0.5Gi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+# Production storage
+# For real clusters, use 50Gi+ with a fast StorageClass (SSD-backed)
+storage:
+  master:
+    size: 5Gi
+  tserver:
+    size: 10Gi
