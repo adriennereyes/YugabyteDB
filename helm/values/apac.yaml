@@ -1,0 +1,53 @@
+# apac.yaml — APAC regional deployment
+# Serves Japan, Australia, Singapore
+#
+# Deploy with:
+#   helm install yb-apac yugabytedb/yugabyte \
+#     -f helm/values/common.yaml -f helm/values/apac.yaml \
+#     -n yb-apac --create-namespace
+#
+# This region's tservers host:
+#   - 3 leader replicas for JP/AU/SG data (via apac_space tablespace)
+#   - 1 follower replica each for Americas and EU data (for cross-region reads)
+
+# 1 master, 3 tservers in this region
+# totalMasters = 3 (across all regions combined)
+replicas:
+  master: 1
+  tserver: 3
+  totalMasters: 3
+
+# Placement flags — tell YugabyteDB where these nodes are physically located
+gflags:
+  master:
+    placement_cloud: onprem
+    placement_region: apac
+    placement_zone: apac-tok-1
+  tserver:
+    placement_cloud: onprem
+    placement_region: apac
+    placement_zone: apac-tok-1
+
+# Production resources
+resource:
+  master:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  tserver:
+    requests:
+      cpu: "4"
+      memory: "8Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+# Storage
+storage:
+  master:
+    size: 10Gi
+  tserver:
+    size: 100Gi

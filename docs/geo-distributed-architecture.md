@@ -9,17 +9,17 @@ Comprehensive guide to the geo-distributed YugabyteDB deployment architecture fo
 ### What the System Does
 
 A global monitoring platform that:
-- **Ingests alerts** from multiple external providers (Datadog, PagerDuty, Nagios, etc.) at high throughput (10,000+ alerts/sec globally)
+- **Ingests alerts** from multiple external providers (Datadog, PagerDuty, Nagios, etc.) via periodic hydration (~30,000 alerts every 30 seconds, ~1,000 alerts/sec sustained)
 - **Displays alerts** to operators via a frontend dashboard that fetches data frequently
 - **Enables operators** to action alerts (acknowledge, escalate, resolve)
 - **Operates across countries** — operators in each country primarily handle their own alerts, but support other countries during off-hours
 
 ### Why the Database Architecture Matters
 
-At 10,000 alerts/sec, the database is the bottleneck. The wrong architecture means:
-- Writes that can't keep up with ingestion volume
-- Reads that are too slow for a responsive dashboard
-- Race conditions where two operators action the same alert simultaneously
+At 1,000 alerts/sec with cross-region visibility requirements, the database architecture determines:
+- Whether writes can keep up with ingestion volume during burst hydration cycles
+- Whether cross-region reads are fast enough for responsive off-hours dashboards
+- Whether the system survives a region failure without data loss
 
 ---
 
@@ -64,8 +64,8 @@ Americas K8s Cluster              EU K8s Cluster                 APAC K8s Cluste
 
 ### Why 3 TServers Per Region
 
-- Enables **RF=3 within a single region** when combined with geo-partitioning
-- All 3 data copies stay local — Raft consensus completes in ~2ms instead of ~150ms
+- Enables **RF=3 local majority** for geo-partitioned writes — Raft consensus completes in ~2ms
+- The 3 local replicas form a Raft majority (3 of 5 in RF=5) without waiting for cross-region acks
 - Provides fault tolerance within a region (1 tserver can go down)
 - Spreads CPU/memory load for higher throughput
 
@@ -73,11 +73,41 @@ Americas K8s Cluster              EU K8s Cluster                 APAC K8s Cluste
 
 Masters handle metadata only (tablet locations, schema, load balancing decisions). They don't store user data. 3 masters total (one per region) provides Raft-based fault tolerance for metadata — if one region goes down, the remaining 2 masters form a majority and keep operating.
 
+### How Clusters Know About Each Other
+
+This is **one YugabyteDB cluster** deployed across three Kubernetes clusters, not three independent clusters. All nodes register with the same master quorum via the `master_addresses` gflag.
+
+Every master and tserver is configured with the addresses of **all** masters:
+
+```yaml
+# In common.yaml (shared by all regions)
+gflags:
+  master:
+    master_addresses: "10.1.0.10:7100,10.2.0.10:7100,10.3.0.10:7100"
+  tserver:
+    master_addresses: "10.1.0.10:7100,10.2.0.10:7100,10.3.0.10:7100"
+```
+
+Since these are separate K8s clusters, the addresses must be **routable IPs** (not K8s service DNS) reachable across datacenters via VPN or dedicated links. Each node also sets `server_broadcast_addresses` to advertise its routable IP.
+
+At startup, each tserver registers with the master leader: "I exist at `<ip>:<port>`, my placement is `onprem.<region>.<zone>`." The master maintains a catalog of all tservers and a tablet directory mapping every tablet to its replica locations. When a tserver needs data from another region, it looks up the tablet directory and sends an RPC directly to the remote tserver.
+
+```
+Master's Tablet Directory:
+┌──────────────┬──────────┬─────────────────────────────────────┐
+│ Tablet       │ Table    │ Replicas (★ = leader)               │
+├──────────────┼──────────┼─────────────────────────────────────┤
+│ tablet-a1    │ alerts_us│ ts-1★, ts-2, ts-3, ts-4, ts-7      │
+│ tablet-e1    │ alerts_de│ ts-4★, ts-5, ts-6, ts-1, ts-7      │
+│ tablet-p1    │ alerts_jp│ ts-7★, ts-8, ts-9, ts-1, ts-4      │
+└──────────────┴──────────┴─────────────────────────────────────┘
+```
+
 ---
 
-## 3. Why Geo-Distributed (Not Alternatives)
+## 3. Why RF=5 Geo-Partitioned (Not Alternatives)
 
-Four architectures were evaluated. Geo-distributed with geo-partitioning was chosen.
+Four architectures were evaluated. RF=5 with leader preference and geo-partitioning was chosen.
 
 ### Option A: RF=3 Cross-Region (No Partitioning) — Rejected
 
@@ -86,42 +116,57 @@ Every write synchronously replicates across all 3 regions via Raft.
 ```
 Write: INSERT alert → Raft to US + EU + APAC → wait for majority → ~150ms
 
-At 10,000 alerts/sec:
+At 1,000 alerts/sec:
   Each write holds a connection for 150ms
-  Need ~1,500 concurrent connections
-  Massive cross-region network traffic
+  Need ~150 concurrent connections
+  Constant cross-region network traffic
 
-  DOES NOT SCALE for this workload.
+  WORKS at this volume but adds unnecessary latency.
+  Every alert write takes 150ms instead of 2ms.
 ```
 
-**Rejected because**: 150ms per write at 10k alerts/sec requires an impractical number of connections and cross-region bandwidth.
+**Rejected because**: 150ms per write is unnecessary overhead when data is country-specific. Also doesn't scale if volume grows.
 
-### Option B: RF=3 Local + Geo-Partitioning — Selected
+### Option B: RF=3 Local + Geo-Partitioning — Considered
 
 Data is partitioned by country and pinned to the regional tservers. Raft consensus happens locally within the region.
 
 ```
 Write: INSERT US alert → Raft among 3 US tservers → ~2ms
+Cross-region read: EU reads US data → ~300ms round trip
 
-At 10,000 alerts/sec:
-  Each write holds a connection for 2ms
-  Need ~20 concurrent connections
+At 1,000 alerts/sec:
+  Write: ~2ms, ~1 concurrent connection
   All Raft traffic stays within the region
 
-  SCALES EASILY.
+  SCALES WELL but cross-region reads are slow.
 ```
 
-**Selected because**: Local writes at 2ms handle 10k alerts/sec with minimal connections. Cross-region reads (off-hours support) at ~300ms are acceptable for the rare case.
+**Considered but not selected because**: Off-hours cross-region support at ~300ms is acceptable but not ideal. No region failure tolerance — if Americas DC goes down, US/CA/BR data is unavailable.
 
-### Option C: RF=3 Local + Read Replicas — Not Needed (Yet)
+### Option C: RF=5 Local Majority + Geo-Partitioning — Selected
 
-Adds asynchronous read replicas in other regions for fast cross-region reads. Approximately double the infrastructure (6 Terraform environments, separate Helm configs for primaries vs replicas, replication lag monitoring).
+Data is partitioned by country. Each partition has 3 replicas in its home region (with leader preference) and 1 replica in each of the other 2 regions. Raft majority (3 of 5) is satisfied locally.
 
-**Not needed because**: Off-hours cross-region support is low-volume. 300ms reads are acceptable. Can be added later if cross-region read latency becomes a problem.
+```
+Write: INSERT US alert → Raft majority among 3 Americas tservers → ~2ms
+       (2 remote replicas receive async, don't block commit)
 
-### Option D: RF=5 Across Regions — Rejected
+Cross-region read: EU reads US data → follower replica in EU → ~2ms
 
-5 copies of every write across regions.
+At 1,000 alerts/sec:
+  Write: ~2ms, ~1 concurrent connection per region
+  Cross-region replication: ~2 MB/sec (async, background)
+  Cross-region reads: ~2ms via local follower
+
+  FAST EVERYWHERE. Survives region failure.
+```
+
+**Selected because**: Combines local write speed with fast cross-region reads. Region failure tolerance (2 copies survive elsewhere). Modest storage and bandwidth overhead is acceptable at this volume.
+
+### Option D: RF=5 Across Regions (No Partitioning) — Rejected
+
+5 copies of every write spread across regions without partitioning.
 
 ```
 RF=5 across 3 regions:
@@ -130,20 +175,19 @@ RF=5 across 3 regions:
   Leader(US) + 1 local(US) = 2 — NOT enough for majority
   Still need 1 cross-region ack → STILL ~150ms
 
-  67% more storage and network than RF=3
-  Same latency. Only benefit: survives 2 region failures.
+  67% more storage than RF=3, same latency.
 ```
 
-**Rejected because**: Same latency as RF=3 cross-region, but 67% more storage and network overhead. Surviving 2 simultaneous region failures is overkill.
+**Rejected because**: Same latency as Option A but 67% more storage. No benefit from the extra copies.
 
 ### Decision Summary
 
-| | Write Latency | At 10k/sec | Storage | Complexity |
-|---|---|---|---|---|
-| **A: RF=3 cross-region** | ~150ms | 1,500 connections | 3x | Simple |
-| **B: RF=3 local + geo-partition** | **~2ms** | **20 connections** | **3x** | **Medium** |
-| **C: RF=3 + read replicas** | ~2ms | 20 connections | 3x + replicas | High |
-| **D: RF=5 cross-region** | ~150ms | 1,500 connections | 5x | Simple |
+| | Write Latency | Cross-Region Read | At 1k/sec | Storage | Region Failure |
+|---|---|---|---|---|---|
+| **A: RF=3 cross-region** | ~150ms | ~2ms (follower) | 150 connections | 3x | Survives |
+| **B: RF=3 local + partition** | ~2ms | ~300ms | 1 connection | 3x | Data lost |
+| **C: RF=5 local + partition** | **~2ms** | **~2ms (follower)** | **1 connection** | **5x** | **Survives** |
+| **D: RF=5 cross-region** | ~150ms | ~2ms (follower) | 150 connections | 5x | Survives |
 
 ---
 
@@ -151,21 +195,31 @@ RF=5 across 3 regions:
 
 ### Raft Consensus (The Core Mechanism)
 
-YugabyteDB uses the Raft consensus protocol to replicate data. This is the same protocol used by etcd, CockroachDB, and TiKV. Every piece of data is stored in a **tablet** (a shard), and each tablet has a Raft group with a leader and followers.
+YugabyteDB uses the Raft consensus protocol to replicate data. Every piece of data is stored in a **tablet** (a shard), and each tablet has a Raft group with a leader and followers.
+
+With RF=5, each tablet has 5 replicas. Leader preference ensures the leader stays in the home region:
 
 ```
 Tablet for alerts_us (US alerts):
 
+  Americas (LEADER PREFERRED):
   TServer-1 (LEADER)      TServer-2 (FOLLOWER)     TServer-3 (FOLLOWER)
   ┌──────────────────┐    ┌──────────────────┐     ┌──────────────────┐
-  │ WAL:             │    │ WAL:             │     │ WAL:             │
-  │  LSN 1: INSERT.. │    │  LSN 1: INSERT.. │     │  LSN 1: INSERT.. │
-  │  LSN 2: UPDATE.. │    │  LSN 2: UPDATE.. │     │  LSN 2: UPDATE.. │
-  │  LSN 3: DELETE.. │    │  LSN 3: DELETE.. │     │  LSN 3: DELETE.. │
+  │ WAL: LSN 1,2,3   │    │ WAL: LSN 1,2,3   │     │ WAL: LSN 1,2,3   │
   └──────────────────┘    └──────────────────┘     └──────────────────┘
          │                        ▲                         ▲
-         │    Raft AppendEntries  │                         │
+         │  Raft (local, ~0.5ms)  │                         │
          └────────────────────────┴─────────────────────────┘
+         │
+         │  Raft (cross-region, async after commit)
+         ├──────────────────────────────────────────────────────────┐
+         ▼                                                          ▼
+  EU:                                     APAC:
+  TServer-4 (FOLLOWER)                    TServer-7 (FOLLOWER)
+  ┌──────────────────┐                    ┌──────────────────┐
+  │ WAL: LSN 1,2,3   │                    │ WAL: LSN 1,2,3   │
+  └──────────────────┘                    └──────────────────┘
+  (receives writes ~60-150ms after commit) (receives writes ~80-150ms after commit)
 ```
 
 ### Write Path (Step by Step)
@@ -178,46 +232,48 @@ Tablet for alerts_us (US alerts):
    country_code = 'US' → alerts_us partition → americas_space tablespace
 
 3. YB routes to the tablet leader for this row
-   (based on hash of primary key, on one of the 3 Americas tservers)
+   (leader is in Americas due to leader_preference)
 
 4. Tablet Leader (TServer-1) appends to its WAL
 
-5. Leader sends Raft AppendEntries RPC to followers:
-   → TServer-2: "Append this write"    (~0.5ms, same datacenter)
-   → TServer-3: "Append this write"    (~0.5ms, same datacenter)
+5. Leader sends Raft AppendEntries to ALL followers:
+   → TServer-2 (Americas): ack ~0.5ms  ← LOCAL
+   → TServer-3 (Americas): ack ~0.5ms  ← LOCAL
+   → TServer-4 (EU):       ack ~80ms   ← CROSS-REGION (doesn't block)
+   → TServer-7 (APAC):     ack ~120ms  ← CROSS-REGION (doesn't block)
 
-6. Majority responds (Leader + 1 follower = 2 of 3): COMMIT
+6. Majority reached (Leader + TServer-2 + TServer-3 = 3 of 5): COMMIT
    Total time: ~2ms
 
 7. App gets: "INSERT 0 1" (success)
 
-8. Third follower eventually catches up (already committed, doesn't block)
+8. EU and APAC followers catch up in background (~80-150ms later)
+   Already committed — doesn't affect the app.
 ```
 
-### Why Majority Is Enough
-
-Raft only requires a **majority** (2 of 3) to commit. This means:
-- If 1 tserver is slow or down, writes still complete
-- The write latency is determined by the **fastest follower**, not the slowest
-- In our setup, all 3 tservers are in the same datacenter, so all are fast (~2ms)
-
-### What Happens During a TServer Failure
+### What Happens During Failures
 
 ```
-Normal operation:
-  TServer-1 (Leader) + TServer-2 (Follower) + TServer-3 (Follower)
-  Majority = 2 of 3 ✓
+Americas TServer-3 goes down:
+  Local replicas: TServer-1 (Leader) + TServer-2
+  Remote replicas: TServer-4 (EU) + TServer-7 (APAC)
+  Majority = 3 of 5: Leader + TServer-2 + either remote = ✓
+  Writes continue. Latency may increase to ~80ms if a remote
+  ack is needed for majority. But this is a degraded state.
 
-TServer-3 goes down:
-  TServer-1 (Leader) + TServer-2 (Follower)
-  Majority = 2 of 3 ✓ (still works, 2 surviving = majority)
-  Writes continue at ~2ms
+Americas TServer-1 (Leader) goes down:
+  Leader election among remaining replicas (~3-5 seconds)
+  TServer-2 or TServer-3 becomes new leader (leader preference)
+  If both local followers are up, writes resume at ~2ms.
 
-TServer-1 (Leader) goes down:
-  TServer-2 or TServer-3 holds a leader election
-  New leader elected in ~3-5 seconds
-  Writes resume after election
-  No data loss (committed writes are on at least 2 tservers)
+Entire Americas region goes down:
+  EU (TServer-4) + APAC (TServer-7) = 2 of 5 — NOT a majority
+  US/CA/BR WRITES STOP until Americas recovers.
+  But: the data is safe (2 copies survive in EU + APAC).
+  To restore writes: promote EU or APAC replica to leader manually.
+
+  Note: reads from follower replicas in EU/APAC still work
+  (serving data up to the point of failure).
 ```
 
 ---
@@ -243,8 +299,8 @@ gflags:
 
 When a tserver starts, it registers with the YB Master: "I am at `onprem.americas.us-east-1`." The master uses this to:
 - Track which tservers are in which region
-- Make placement decisions for tablet replicas
-- Balance leaders across zones
+- Make placement decisions for tablet replicas based on tablespace rules
+- Route leader preference to the correct region
 
 ### What They Do NOT Do
 
@@ -259,13 +315,9 @@ MISCONCEPTION:
 
 REALITY:
   Placement flags tell YB WHERE the tserver IS.
-  Without geo-partitioning, YB hash-distributes data
+  TABLESPACES tell YB WHERE the data SHOULD GO.
+  Without tablespaces, YB hash-distributes data
   RANDOMLY across ALL tservers in ALL regions.
-
-  A US alert could end up on an APAC tserver.
-  The country_code column is just data — YB doesn't
-  use it for placement decisions unless you set up
-  geo-partitioning.
 ```
 
 ### Where They're Configured
@@ -292,9 +344,6 @@ INSERT INTO alerts VALUES ('aaa', 'US', ...);
 
 INSERT INTO alerts VALUES ('bbb', 'DE', ...);
   hash('bbb') = 48211 → Tablet 3 → Leader: APAC TServer-7  ← EU alert in APAC!
-
-YB hashes the primary key and distributes randomly.
-It does NOT look at country_code. The column is just data.
 ```
 
 ### The Solution: Tablespaces + Partitions
@@ -302,61 +351,168 @@ It does NOT look at country_code. The column is just data.
 Geo-partitioning creates a chain that links country codes to physical regions:
 
 ```
-country_code → partition → tablespace → tservers
+country_code → partition → tablespace → tservers (3 local + 2 remote)
 
-'US' → alerts_us → americas_space → Americas TServers (onprem.americas.us-east-1)
-'CA' → alerts_ca → americas_space → Americas TServers (same physical location)
-'BR' → alerts_br → americas_space → Americas TServers (same physical location)
-'DE' → alerts_de → eu_space       → EU TServers (onprem.eu.eu-west-1)
-'JP' → alerts_jp → apac_space     → APAC TServers (onprem.apac.apac-tok-1)
+'US' → alerts_us → americas_space → 3 Americas TServers (leader) + 1 EU + 1 APAC
+'CA' → alerts_ca → americas_space → same physical placement
+'BR' → alerts_br → americas_space → same physical placement
+'DE' → alerts_de → eu_space       → 3 EU TServers (leader) + 1 Americas + 1 APAC
+'JP' → alerts_jp → apac_space     → 3 APAC TServers (leader) + 1 Americas + 1 EU
 ```
 
 ### SQL Setup
 
-#### Step 1: Create Tablespaces (One Per Region)
+#### Step 1: Create Tablespaces (RF=5, Leader Preference Per Region)
 
-Tablespaces map a name to a physical placement rule:
+Each tablespace places 3 replicas in the home region (with `leader_preference`) and 1 replica in each of the other 2 regions:
 
 ```sql
--- Americas: all 3 replicas on Americas tservers
+-- Americas: 3 local (leader preferred) + 1 EU + 1 APAC
 CREATE TABLESPACE americas_space WITH (
-  replica_placement = '{"num_replicas":3, "placement_blocks":[
-    {"cloud":"onprem","region":"americas","zone":"us-east-1","min_num_replicas":3}
+  replica_placement = '{"num_replicas":5, "placement_blocks":[
+    {"cloud":"onprem","region":"americas","zone":"us-east-1","min_num_replicas":3,
+     "leader_preference":1},
+    {"cloud":"onprem","region":"eu","zone":"eu-west-1","min_num_replicas":1},
+    {"cloud":"onprem","region":"apac","zone":"apac-tok-1","min_num_replicas":1}
   ]}'
 );
 
--- EU: all 3 replicas on EU tservers
+-- EU: 3 local (leader preferred) + 1 Americas + 1 APAC
 CREATE TABLESPACE eu_space WITH (
-  replica_placement = '{"num_replicas":3, "placement_blocks":[
-    {"cloud":"onprem","region":"eu","zone":"eu-west-1","min_num_replicas":3}
+  replica_placement = '{"num_replicas":5, "placement_blocks":[
+    {"cloud":"onprem","region":"eu","zone":"eu-west-1","min_num_replicas":3,
+     "leader_preference":1},
+    {"cloud":"onprem","region":"americas","zone":"us-east-1","min_num_replicas":1},
+    {"cloud":"onprem","region":"apac","zone":"apac-tok-1","min_num_replicas":1}
   ]}'
 );
 
--- APAC: all 3 replicas on APAC tservers
+-- APAC: 3 local (leader preferred) + 1 Americas + 1 EU
 CREATE TABLESPACE apac_space WITH (
+  replica_placement = '{"num_replicas":5, "placement_blocks":[
+    {"cloud":"onprem","region":"apac","zone":"apac-tok-1","min_num_replicas":3,
+     "leader_preference":1},
+    {"cloud":"onprem","region":"americas","zone":"us-east-1","min_num_replicas":1},
+    {"cloud":"onprem","region":"eu","zone":"eu-west-1","min_num_replicas":1}
+  ]}'
+);
+
+-- Global tablespace: 1 replica per region (for tags, teams, etc.)
+-- Writes are ~150ms (cross-region Raft) but these tables are small and rarely written
+CREATE TABLESPACE global_space WITH (
   replica_placement = '{"num_replicas":3, "placement_blocks":[
-    {"cloud":"onprem","region":"apac","zone":"apac-tok-1","min_num_replicas":3}
+    {"cloud":"onprem","region":"americas","zone":"us-east-1","min_num_replicas":1},
+    {"cloud":"onprem","region":"eu","zone":"eu-west-1","min_num_replicas":1},
+    {"cloud":"onprem","region":"apac","zone":"apac-tok-1","min_num_replicas":1}
   ]}'
 );
 ```
 
-#### Step 2: Create Partitioned Tables
+#### Step 2: Create Tables
+
+The schema has two categories: **global tables** (shared, no duplicates) and **geo-partitioned tables** (country-specific).
+
+##### Global Tables (tags, teams, escalations)
 
 ```sql
+-- Tags: global, no duplicates across countries
+-- Writes are rare (admin operations) so ~150ms cross-region Raft is acceptable
+-- Reads are ~2ms from any region (every region has a local replica)
+CREATE TABLE tags (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  description TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+) TABLESPACE global_space;
+
+-- Teams: global
+CREATE TABLE teams (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now()
+) TABLESPACE global_space;
+
+-- Escalations: global (relates to tags and teams)
+CREATE TABLE escalations (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  tag_id UUID NOT NULL,       -- references tags(id) — enforced in app
+  team_id UUID NOT NULL,      -- references teams(id) — enforced in app
+  priority INT NOT NULL,
+  notify_after_minutes INT,
+  created_at TIMESTAMPTZ DEFAULT now()
+) TABLESPACE global_space;
+```
+
+##### Geo-Partitioned Tables
+
+```sql
+-- Alerts: partitioned by country
 CREATE TABLE alerts (
   id UUID DEFAULT gen_random_uuid(),
   country_code TEXT NOT NULL,
-  alert_data JSONB,
+  name TEXT NOT NULL,
   severity TEXT NOT NULL DEFAULT 'info',
   status TEXT NOT NULL DEFAULT 'active',
   source TEXT,
+  config JSONB,
   created_at TIMESTAMPTZ DEFAULT now(),
   updated_at TIMESTAMPTZ DEFAULT now(),
   PRIMARY KEY (country_code, id)
 ) PARTITION BY LIST (country_code);
-```
 
-**Important**: `country_code` MUST be part of the primary key for partitioning to work. See Gotchas section.
+-- Alert-tag mapping: partitioned (co-located with alerts)
+CREATE TABLE alert_tags (
+  alert_id UUID NOT NULL,
+  country_code TEXT NOT NULL,
+  tag_id UUID NOT NULL,        -- references tags(id) — enforced in app
+  PRIMARY KEY (country_code, alert_id, tag_id)
+) PARTITION BY LIST (country_code);
+
+-- Uptime windows: partitioned (belongs to alerts)
+CREATE TABLE uptime_windows (
+  id UUID DEFAULT gen_random_uuid(),
+  alert_id UUID NOT NULL,
+  country_code TEXT NOT NULL,
+  day_of_week INT NOT NULL,
+  start_time TIME NOT NULL,
+  end_time TIME NOT NULL,
+  PRIMARY KEY (country_code, id)
+) PARTITION BY LIST (country_code);
+
+-- Active alert instances: partitioned
+CREATE TABLE active_alert_instances (
+  id UUID DEFAULT gen_random_uuid(),
+  alert_id UUID NOT NULL,
+  country_code TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'firing',
+  triggered_at TIMESTAMPTZ DEFAULT now(),
+  resolved_at TIMESTAMPTZ,
+  PRIMARY KEY (country_code, id)
+) PARTITION BY LIST (country_code);
+
+-- Comments: partitioned (belongs to active_alert_instances)
+CREATE TABLE comments (
+  id UUID DEFAULT gen_random_uuid(),
+  instance_id UUID NOT NULL,
+  country_code TEXT NOT NULL,
+  author TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (country_code, id)
+) PARTITION BY LIST (country_code);
+
+-- Downtimes: partitioned (belongs to active_alert_instances)
+CREATE TABLE downtimes (
+  id UUID DEFAULT gen_random_uuid(),
+  instance_id UUID NOT NULL,
+  country_code TEXT NOT NULL,
+  reason TEXT,
+  starts_at TIMESTAMPTZ NOT NULL,
+  ends_at TIMESTAMPTZ,
+  created_by TEXT NOT NULL,
+  PRIMARY KEY (country_code, id)
+) PARTITION BY LIST (country_code);
+```
 
 #### Step 3: Create Partitions Per Country
 
@@ -375,29 +531,118 @@ CREATE TABLE alerts_fr PARTITION OF alerts FOR VALUES IN ('FR') TABLESPACE eu_sp
 CREATE TABLE alerts_jp PARTITION OF alerts FOR VALUES IN ('JP') TABLESPACE apac_space;
 CREATE TABLE alerts_au PARTITION OF alerts FOR VALUES IN ('AU') TABLESPACE apac_space;
 CREATE TABLE alerts_sg PARTITION OF alerts FOR VALUES IN ('SG') TABLESPACE apac_space;
+
+-- Repeat for ALL partitioned tables (alert_tags, uptime_windows,
+-- active_alert_instances, comments, downtimes)
+-- Each country gets a partition in each table, mapped to its region's tablespace.
 ```
 
-### Result
+### Result: Data Distribution Across Regions
 
 ```
-Americas TServers            EU TServers               APAC TServers
-┌──────────────────┐        ┌──────────────────┐      ┌──────────────────┐
-│ americas_space:  │        │ eu_space:        │      │ apac_space:      │
-│                  │        │                  │      │                  │
-│  alerts_us (US)  │        │  alerts_de (DE)  │      │  alerts_jp (JP)  │
-│  alerts_ca (CA)  │        │  alerts_gb (GB)  │      │  alerts_au (AU)  │
-│  alerts_br (BR)  │        │  alerts_fr (FR)  │      │  alerts_sg (SG)  │
-│                  │        │                  │      │                  │
-│  All 3 copies    │        │  All 3 copies    │      │  All 3 copies    │
-│  of each country │        │  of each country │      │  of each country │
-│  are HERE        │        │  are HERE        │      │  are HERE        │
-│  (RF=3 local)    │        │  (RF=3 local)    │      │  (RF=3 local)    │
-└──────────────────┘        └──────────────────┘      └──────────────────┘
+Americas DC (3 tservers)         EU DC (3 tservers)        APAC DC (3 tservers)
+┌──────────────────────┐        ┌────────────────────┐    ┌────────────────────┐
+│                      │        │                    │    │                    │
+│  alerts_us × 3 ★     │        │  alerts_us × 1     │    │  alerts_us × 1     │
+│  alerts_ca × 3 ★     │        │  alerts_ca × 1     │    │  alerts_ca × 1     │
+│  alerts_br × 3 ★     │        │  alerts_br × 1     │    │  alerts_br × 1     │
+│  (leaders here)      │        │  (follower)        │    │  (follower)        │
+│                      │        │                    │    │                    │
+│  alerts_de × 1       │        │  alerts_de × 3 ★   │    │  alerts_de × 1     │
+│  alerts_gb × 1       │        │  alerts_gb × 3 ★   │    │  alerts_gb × 1     │
+│  alerts_fr × 1       │        │  alerts_fr × 3 ★   │    │  alerts_fr × 1     │
+│  (follower)          │        │  (leaders here)    │    │  (follower)        │
+│                      │        │                    │    │                    │
+│  alerts_jp × 1       │        │  alerts_jp × 1     │    │  alerts_jp × 3 ★   │
+│  alerts_au × 1       │        │  alerts_au × 1     │    │  alerts_au × 3 ★   │
+│  alerts_sg × 1       │        │  alerts_sg × 1     │    │  alerts_sg × 3 ★   │
+│  (follower)          │        │  (follower)        │    │  (leaders here)    │
+│                      │        │                    │    │                    │
+│  tags (global) × 1   │        │  tags (global) × 1 │    │  tags (global) × 1 │
+│  teams (global) × 1  │        │  teams (global) × 1│    │  teams (global) × 1│
+│                      │        │                    │    │                    │
+└──────────────────────┘        └────────────────────┘    └────────────────────┘
+
+★ = leader (via leader_preference)
 ```
 
 ---
 
-## 7. Multi-Country Per Region
+## 7. Table Relationships and Foreign Keys
+
+### Schema Relationships
+
+```
+                    GLOBAL (global_space)              GEO-PARTITIONED (per-region)
+              ┌──────────────┐
+              │    tags       │◄─────────┐
+              └──────┬───────┘          │
+                     │                   │
+              ┌──────┴───────┐    ┌─────┴──────────┐
+              │  escalations │    │    alerts       │──── uptime_windows
+              └──────────────┘    │                 │──── alert_tags (→ tags)
+              ┌──────────────┐    └───────┬────────┘
+              │    teams     │            │
+              └──────────────┘    ┌───────┴────────────────┐
+                                  │  active_alert_instances │
+                                  └───────┬────────────────┘
+                                          │
+                                  ┌───────┴───┬────────────┐
+                                  │           │            │
+                              comments    downtimes
+```
+
+### Why Foreign Keys Are Not Used
+
+YugabyteDB (like PostgreSQL) does not support `FOREIGN KEY` constraints that reference partitioned tables. This means:
+
+```sql
+-- THIS FAILS:
+CREATE TABLE comments (
+  ...
+  instance_id UUID REFERENCES active_alert_instances(id),  -- ERROR
+  ...
+) PARTITION BY LIST (country_code);
+```
+
+**What you lose**: The database won't automatically verify that a referenced row exists on INSERT, or cascade deletes.
+
+**What you keep**: The `instance_id` column still exists. JOINs still work. The relationship is in the data model — only the automatic validation constraint is missing.
+
+**Why it's acceptable for this system**:
+- Related writes happen in the **same transaction, same region** (e.g., creating an alert instance and its first comment)
+- The write path is controlled (ingestion pipeline and operator UI — not ad-hoc SQL)
+- Deletes are rare (alerts resolve, they're rarely deleted)
+- Worst case is an orphaned row (a comment pointing to a deleted instance), which is a minor data quality issue, not a system failure
+
+**Mitigations**:
+1. Wrap related writes in transactions (both tables are co-located, so transactions are local and fast)
+2. Delete children before parents explicitly in application code
+3. Protect tag deletion with an in-use check at the app layer
+4. Run periodic cleanup jobs to remove orphaned rows
+
+### How JOINs Work Between Global and Partitioned Tables
+
+```sql
+-- "Get all active alerts with their tags for US"
+SELECT a.id, a.name, a.severity, t.name AS tag_name
+FROM alerts a
+JOIN alert_tags at ON a.id = at.alert_id AND a.country_code = at.country_code
+JOIN tags t ON at.tag_id = t.id
+WHERE a.country_code = 'US';
+
+-- Execution:
+--   alerts_us     → americas_space → Americas tservers (leader, local)  ~2ms
+--   alert_tags_us → americas_space → Americas tservers (co-located)     ~2ms
+--   tags          → global_space   → local replica in Americas          ~2ms
+--   Total: ~2-5ms ✓
+```
+
+The `alert_tags` junction table is partitioned like alerts (co-located), and `tags` has a replica in every region (global). So this JOIN is fully local.
+
+---
+
+## 8. Multi-Country Per Region
 
 ### Country-to-Region Mapping
 
@@ -411,62 +656,65 @@ Each regional K8s cluster serves multiple countries. All countries in a region s
 
 ### Within-Region Cross-Country Access
 
-Countries in the same region can access each other's data at local speed because the data is on the same tservers:
+Countries in the same region access each other's data at local speed:
 
 ```
 Canadian operator reads US alerts:
   SELECT * FROM alerts WHERE country_code = 'US';
-  → alerts_us partition → americas_space → Americas tservers
-  → DATA IS RIGHT HERE (same tservers as Canadian data)
-  → Latency: ~2ms ✓
+  → alerts_us partition → americas_space → Americas tservers (leader here)
+  → ~2ms ✓
 
 Brazilian operator reads all Americas alerts:
   SELECT * FROM alerts WHERE country_code IN ('US', 'CA', 'BR');
   → All 3 partitions → all in americas_space → same tservers
-  → Latency: ~2ms ✓
+  → ~2ms ✓
 ```
 
-### Cross-Region Access (Off-Hours)
+### Cross-Region Access
 
-Countries in different regions access each other's data via cross-region routing:
+With RF=5 and follower reads enabled, cross-region reads are also fast:
 
 ```
-German operator reads US alerts (off-hours support):
+EU operator reads US alerts (off-hours):
+  SET yb_read_from_followers = true;
+  SET yb_follower_read_staleness_ms = 5000;
   SELECT * FROM alerts WHERE country_code = 'US';
-  → alerts_us → americas_space → Americas tservers
-  → EU tserver routes query to Americas tserver
-  → Latency: ~300ms (150ms each way)
+  → alerts_us has a follower replica in EU
+  → Read from local follower: ~2ms ✓ (up to 5 seconds stale)
+
+EU operator needs absolute latest US alert state:
+  SET yb_read_from_followers = false;  -- strong read
+  SELECT * FROM alerts WHERE country_code = 'US';
+  → Must go to Americas leader: ~300ms (round trip)
 ```
 
 ---
 
-## 8. Data Flow: Writes
+## 9. Data Flow: Writes
 
 ### Local Write (Normal Operation — 90% of Traffic)
 
 ```
-Alert ingested from Datadog for US:
+Alert hydration cycle — 30,000 alerts arrive from providers:
 
-t=0ms    App (Americas): INSERT INTO alerts (country_code, alert_data)
-                         VALUES ('US', '{"source":"datadog","msg":"CPU high"}')
-             │
-             ▼
+t=0ms    Ingestion pipeline (Americas): batch INSERT into alerts
+         VALUES ('US', ...), ('US', ...), ('CA', ...), ('BR', ...) ...
+
 t=0ms    PostgreSQL partition routing:
          country_code='US' → alerts_us → americas_space
-             │
-             ▼
-t=0ms    Routed to tablet leader on Americas TServer-1
-             │
-             ├──→ Americas TServer-2 (Raft follower): "Append" → OK (~0.5ms)
-             ├──→ Americas TServer-3 (Raft follower): "Append" → OK (~0.5ms)
-             │
-             ▼
-t=1ms    Majority (2 of 3): COMMIT
-             │
-             ▼
-t=2ms    App gets: "INSERT 0 1"
+         country_code='CA' → alerts_ca → americas_space
+         country_code='BR' → alerts_br → americas_space
 
-Total: ~2ms. All Raft traffic stays within the Americas datacenter.
+t=0ms    Each routed to tablet leader on Americas tservers
+             │
+             ├──→ Local followers (Americas): ack ~0.5ms
+             │    3 of 5 majority reached: COMMIT (~2ms)
+             │
+             ├──→ EU follower: ack ~80ms (async, after commit)
+             └──→ APAC follower: ack ~120ms (async, after commit)
+
+Total write latency: ~2ms
+EU/APAC followers catch up within ~150ms (background)
 ```
 
 ### Cross-Region Write (Off-Hours — 10% of Traffic)
@@ -481,30 +729,27 @@ t=0ms    App (EU): UPDATE alerts SET status='escalated'
 t=0ms    Partition routing: country_code='US' → alerts_us → americas_space
              │
              ▼
-t=0ms    EU TServer-4: "This data is on Americas tservers. Forwarding."
+t=0ms    EU TServer-4: "Leader is in Americas. Forwarding."
              │
-             ──── 150ms network (EU → Americas) ────
-             │
-             ▼
-t=150ms  Americas TServer-1 (tablet leader): Raft consensus
-             │
-             ├──→ TServer-2: OK (~0.5ms)
-             ├──→ TServer-3: OK (~0.5ms)
+             ──── ~80ms network (EU → Americas) ────
              │
              ▼
-t=151ms  COMMIT
+t=80ms   Americas TServer-1 (leader): Raft consensus
              │
-             ──── 150ms network (Americas → EU) ────
+             ├──→ TServer-2 (Americas): ack ~0.5ms
+             ├──→ TServer-3 (Americas): ack ~0.5ms → majority: COMMIT
+             │
+             ──── ~80ms network (Americas → EU) ────
              │
              ▼
-t=301ms  App (EU) gets: "UPDATE 1"
+t=161ms  App (EU) gets: "UPDATE 1"
 
-Total: ~300ms. Acceptable for low-volume off-hours operations.
+Total: ~160ms. Acceptable for interactive off-hours operations.
 ```
 
 ---
 
-## 9. Data Flow: Reads
+## 10. Data Flow: Reads
 
 ### Local Read (Same Country — Fastest)
 
@@ -523,108 +768,109 @@ US operator dashboard: SELECT * FROM alerts
   Read directly from local storage: ~2ms
 ```
 
-### Within-Region Cross-Country Read (Same Speed)
+### Cross-Region Read via Follower (Off-Hours)
 
 ```
-Canadian operator reads Brazilian alerts:
-  SELECT * FROM alerts WHERE country_code = 'BR' AND severity = 'critical'
+EU operator reads US alerts with follower reads enabled:
+  SET yb_read_from_followers = true;
+  SELECT * FROM alerts WHERE country_code = 'US' AND status = 'active'
     │
     ▼
-  alerts_br → americas_space → Americas tservers (SAME datacenter)
+  alerts_us has a follower replica on EU TServer-4
     │
     ▼
-  ~2ms (data is on the same tservers)
+  Read from local follower: ~2ms (data may be up to staleness window old)
 ```
 
-### Cross-Region Read (Off-Hours)
+### Read Latency vs Data Volume
+
+Network round-trip dominates for cross-region strong reads, but data volume matters for large result sets:
 
 ```
-EU operator reads US alerts:
-  SELECT * FROM alerts WHERE country_code = 'US'
-    │
-    ▼
-  alerts_us → americas_space → Americas tservers
-    │
-    ▼
-  EU tserver forwards to Americas: ~300ms round-trip
+Local reads (same region):
+  50 rows (~50KB):       ~2ms
+  10,000 rows (~10MB):   ~10-50ms (disk I/O + serialization)
+  1M rows (~1GB):        seconds (full partition scan)
+
+Cross-region strong reads:
+  50 rows:   ~80ms (request) + 2ms (read) + ~80ms (response) = ~162ms
+  10,000 rows: ~162ms + ~80ms (10MB transfer) = ~242ms
+  1M rows:   ~162ms + ~8s (1GB transfer) = ~8s+
+
+Cross-region follower reads:
+  Any size: same as local reads (data is on local follower)
 ```
 
-### Follower Reads (Optional Optimization)
-
-For dashboards where milliseconds of staleness are acceptable:
-
-```sql
--- Enable follower reads for this session
-SET yb_read_from_followers = true;
-SET yb_follower_read_staleness_ms = 5000;  -- accept up to 5 seconds stale
-
--- Now reads come from the nearest replica, even if it's a follower
-SELECT * FROM alerts WHERE country_code = 'US';  -- reads from local follower
-```
-
-This is useful in Option A (RF=3 cross-region where every region has a copy). In our geo-partitioned setup (Option B), follower reads only help within the same region (since there are no replicas in other regions).
+For the monitoring dashboard (50 rows, refreshes every 5 seconds), cross-region follower reads at ~2ms with 5-second staleness is ideal.
 
 ---
 
-## 10. Performance at 10,000 Alerts/Sec
+## 11. Performance at 1,000 Alerts/Sec
 
 ### Write Throughput Math
 
 ```
-Geo-partitioned (our setup):
+Burst pattern (hydration cycle):
+  30,000 alerts arrive every 30 seconds
+  Burst write rate: ~15,000 alerts/sec for ~2 seconds
+  Then idle for ~28 seconds
+
+Per region during burst (~5,000 alerts/sec):
   Write latency: ~2ms per insert
-  1 connection can do: 1000ms / 2ms = 500 writes/sec
-  For 10,000 writes/sec: 10,000 / 500 = 20 concurrent connections
+  Connections needed: 5,000 × 0.002s = 10 concurrent connections
+  ysql_max_connections: 300 → 30x headroom
 
-  Distributed across 3 regions:
-    Americas: ~3,300 alerts/sec → 7 connections
-    EU:       ~3,300 alerts/sec → 7 connections
-    APAC:     ~3,300 alerts/sec → 7 connections
+  With batch inserts (recommended):
+    1 batch INSERT of 5,000 rows: ~50-200ms
+    Connections needed: ~1
 
-  EASILY manageable.
-
-Cross-region RF=3 (rejected Option A):
-  Write latency: ~150ms per insert
-  1 connection can do: 1000ms / 150ms = 6.67 writes/sec
-  For 10,000 writes/sec: 10,000 / 6.67 = 1,500 concurrent connections
-
-  Plus massive cross-region network traffic:
-    10,000 writes/sec × 2 Raft RPCs = 20,000 cross-region RPCs/sec
-    Each carrying ~1KB payload = ~20 MB/sec cross-region bandwidth
-
-  IMPRACTICAL at this scale.
+Sustained average (1,000 alerts/sec):
+  Per region: ~333 alerts/sec
+  Connections needed: 333 × 0.002s = ~1 concurrent connection
 ```
 
-### Read Throughput
+### Cross-Region Replication Bandwidth
 
 ```
-Dashboard refresh (per operator):
-  ~10 queries per refresh × refresh every 5 seconds = 2 queries/sec/operator
+1,000 alerts/sec × 1KB × 2 remote replicas = 2 MB/sec
+  = ~5.2 TB/month cross-region traffic
 
-  50 operators per region × 2 queries/sec = 100 queries/sec/region
-
-  At ~2ms per local read:
-    100 queries/sec × 2ms = 0.2 seconds of tserver time per second
-
-  NEGLIGIBLE load. Reads are not the bottleneck.
+On-prem: trivial for any dedicated inter-DC link
+Cloud: ~$104/month (AWS cross-region at $0.02/GB)
 ```
 
-### Network Bandwidth
+### Storage Growth
 
 ```
-Geo-partitioned:
-  All Raft traffic stays within the region
-  3,300 writes/sec × 2 Raft RPCs × ~1KB = ~6.6 MB/sec intra-region
-  Cross-region traffic: only off-hours queries (~negligible)
+30,000 alerts × every 30 seconds × 24 hours × 5 copies (RF=5):
 
-Cross-region RF=3:
-  10,000 writes/sec × 2 cross-region Raft RPCs × ~1KB = ~20 MB/sec cross-region
-  Sustained 24/7 over international links
+  Per day:    30,000 × 2,880 cycles × 1KB × 5 = 432 GB/day
+  Per month:  ~13 TB/month
+  Per year:   ~156 TB/year
+
+Retention strategy required:
+  7 days:    ~3 TB active data
+  30 days:   ~13 TB (size disks accordingly)
+  90 days:   ~39 TB (consider archival to cold storage)
+```
+
+### Data Retention
+
+YugabyteDB YSQL does not have built-in TTL. Use a periodic cleanup job:
+
+```sql
+-- Daily cleanup: delete resolved alerts older than 30 days
+-- Run per country for partition pruning benefit
+DELETE FROM alerts
+WHERE country_code = 'US'
+  AND status = 'resolved'
+  AND created_at < now() - INTERVAL '30 days';
+-- Repeat per country code
 ```
 
 ---
 
-## 11. Where Configuration Lives
+## 12. Where Configuration Lives
 
 ### Configuration Layer Map
 
@@ -637,14 +883,14 @@ DECLARATIVE (configured before deployment):
 │  │ common.yaml          │      │ americas/terraform.tfvars │     │
 │  │  ysql_max_conn: 300  │      │  kube_context: k8s-amer  │     │
 │  │  deadlock_det: true  │      │  master_replicas: 1      │     │
-│  │                      │      │  tserver_replicas: 3     │     │
-│  │ americas.yaml        │      │                          │     │
-│  │  placement_cloud:    │      │ eu/terraform.tfvars      │     │
-│  │    onprem            │      │  kube_context: k8s-eu    │     │
-│  │  placement_region:   │      │  master_replicas: 1      │     │
-│  │    americas          │      │  tserver_replicas: 3     │     │
-│  │  placement_zone:     │      │                          │     │
-│  │    us-east-1         │      │ apac/terraform.tfvars    │     │
+│  │  master_addresses:   │      │  tserver_replicas: 3     │     │
+│  │   10.1.0.10:7100,    │      │                          │     │
+│  │   10.2.0.10:7100,    │      │ eu/terraform.tfvars      │     │
+│  │   10.3.0.10:7100     │      │  kube_context: k8s-eu    │     │
+│  │                      │      │  master_replicas: 1      │     │
+│  │ americas.yaml        │      │  tserver_replicas: 3     │     │
+│  │  placement_region:   │      │                          │     │
+│  │    americas           │      │ apac/terraform.tfvars    │     │
 │  │                      │      │  kube_context: k8s-apac  │     │
 │  │ eu.yaml              │      │  master_replicas: 1      │     │
 │  │  placement_region:   │      │  tserver_replicas: 3     │     │
@@ -664,17 +910,19 @@ POST-DEPLOYMENT (requires running clusters):
 │  ┌─────────────────────┐      ┌──────────────────────────┐     │
 │  │ modify_placement_   │      │ CREATE TABLESPACE        │     │
 │  │   info              │      │   americas_space ...     │     │
-│  │ onprem.americas.    │      │                          │     │
-│  │   us-east-1,        │      │ CREATE TABLE alerts      │     │
-│  │ onprem.eu.          │      │   PARTITION BY LIST      │     │
-│  │   eu-west-1,        │      │   (country_code)         │     │
-│  │ onprem.apac.        │      │                          │     │
-│  │   apac-tok-1        │      │ CREATE TABLE alerts_us   │     │
-│  │ 3                   │      │   PARTITION OF alerts    │     │
-│  │                     │      │   FOR VALUES IN ('US')   │     │
-│  │ (tells master the   │      │   TABLESPACE             │     │
-│  │  cluster topology)  │      │     americas_space       │     │
-│  └─────────────────────┘      └──────────────────────────┘     │
+│  │ onprem.americas.    │      │   (RF=5, leader_pref)    │     │
+│  │   us-east-1,        │      │                          │     │
+│  │ onprem.eu.          │      │ CREATE TABLESPACE        │     │
+│  │   eu-west-1,        │      │   global_space ...       │     │
+│  │ onprem.apac.        │      │   (RF=3, 1 per region)   │     │
+│  │   apac-tok-1        │      │                          │     │
+│  │ 5                   │      │ CREATE TABLE alerts      │     │
+│  │                     │      │   PARTITION BY LIST      │     │
+│  │ (tells master the   │      │   (country_code)         │     │
+│  │  cluster topology   │      │                          │     │
+│  │  and RF=5)          │      │ CREATE TABLE tags        │     │
+│  └─────────────────────┘      │   TABLESPACE global_space│     │
+│                                └──────────────────────────┘     │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -685,71 +933,42 @@ POST-DEPLOYMENT (requires running clusters):
 1. Deploy Americas cluster:  terraform apply (in americas/ environment)
 2. Deploy EU cluster:        terraform apply (in eu/ environment)
 3. Deploy APAC cluster:      terraform apply (in apac/ environment)
-4. Set cluster placement:    yb-admin modify_placement_info ...
-5. Create tablespaces:       SQL DDL (once, via any tserver)
-6. Create tables:            SQL DDL with partitioning
-7. App connects and writes:  data automatically routes to correct region
+4. Set cluster placement:    yb-admin modify_placement_info \
+                               onprem.americas.us-east-1,\
+                               onprem.eu.eu-west-1,\
+                               onprem.apac.apac-tok-1 5
+5. Create tablespaces:       SQL DDL (americas_space, eu_space, apac_space, global_space)
+6. Create global tables:     tags, teams, escalations (in global_space)
+7. Create partitioned tables: alerts, active_alert_instances, etc.
+8. Create partitions:        per country, mapped to regional tablespaces
+9. App connects and writes:  data automatically routes to correct region
 ```
 
 ---
 
-## 12. Operational Procedures
+## 13. Operational Procedures
 
 ### Adding a New Country to an Existing Region
 
 When Mexico joins the Americas monitoring system:
 
 ```sql
--- One SQL statement. No infrastructure changes.
+-- One SQL statement per partitioned table. No infrastructure changes.
 CREATE TABLE alerts_mx PARTITION OF alerts
   FOR VALUES IN ('MX') TABLESPACE americas_space;
-
--- Repeat for every partitioned table:
-CREATE TABLE alert_actions_mx PARTITION OF alert_actions
+CREATE TABLE alert_tags_mx PARTITION OF alert_tags
+  FOR VALUES IN ('MX') TABLESPACE americas_space;
+CREATE TABLE uptime_windows_mx PARTITION OF uptime_windows
+  FOR VALUES IN ('MX') TABLESPACE americas_space;
+CREATE TABLE active_alert_instances_mx PARTITION OF active_alert_instances
+  FOR VALUES IN ('MX') TABLESPACE americas_space;
+CREATE TABLE comments_mx PARTITION OF comments
+  FOR VALUES IN ('MX') TABLESPACE americas_space;
+CREATE TABLE downtimes_mx PARTITION OF downtimes
   FOR VALUES IN ('MX') TABLESPACE americas_space;
 ```
 
-No Terraform changes. No Helm changes. No restarts. The app code doesn't change — it just starts inserting with `country_code = 'MX'` and data routes automatically.
-
-### Adding a New Table
-
-Every table with country-specific data needs the same partitioning pattern:
-
-```sql
--- Example: alert_actions table
-CREATE TABLE alert_actions (
-  id UUID DEFAULT gen_random_uuid(),
-  alert_id UUID NOT NULL,
-  country_code TEXT NOT NULL,
-  action TEXT NOT NULL,
-  operator_id UUID,
-  notes TEXT,
-  created_at TIMESTAMPTZ DEFAULT now(),
-  PRIMARY KEY (country_code, id)
-) PARTITION BY LIST (country_code);
-
--- One partition per country, mapped to its region's tablespace
-CREATE TABLE alert_actions_us PARTITION OF alert_actions FOR VALUES IN ('US') TABLESPACE americas_space;
-CREATE TABLE alert_actions_ca PARTITION OF alert_actions FOR VALUES IN ('CA') TABLESPACE americas_space;
-CREATE TABLE alert_actions_br PARTITION OF alert_actions FOR VALUES IN ('BR') TABLESPACE americas_space;
-CREATE TABLE alert_actions_de PARTITION OF alert_actions FOR VALUES IN ('DE') TABLESPACE eu_space;
-CREATE TABLE alert_actions_gb PARTITION OF alert_actions FOR VALUES IN ('GB') TABLESPACE eu_space;
-CREATE TABLE alert_actions_fr PARTITION OF alert_actions FOR VALUES IN ('FR') TABLESPACE eu_space;
-CREATE TABLE alert_actions_jp PARTITION OF alert_actions FOR VALUES IN ('JP') TABLESPACE apac_space;
-CREATE TABLE alert_actions_au PARTITION OF alert_actions FOR VALUES IN ('AU') TABLESPACE apac_space;
-CREATE TABLE alert_actions_sg PARTITION OF alert_actions FOR VALUES IN ('SG') TABLESPACE apac_space;
-```
-
-Tables that are NOT country-specific (e.g., global config, user accounts) can be created normally without partitioning:
-
-```sql
--- Global table — no partitioning needed
--- Gets hash-distributed across all regions (fine for small/medium tables)
-CREATE TABLE system_config (
-  key TEXT PRIMARY KEY,
-  value JSONB
-);
-```
+No Terraform changes. No Helm changes. No restarts. The app starts inserting with `country_code = 'MX'` and data routes automatically.
 
 ### Adding a New Region
 
@@ -764,21 +983,27 @@ Adding a 4th region (e.g., Middle East) requires infrastructure changes:
    yb-admin modify_placement_info \
      onprem.americas.us-east-1,onprem.eu.eu-west-1,\
      onprem.apac.apac-tok-1,onprem.me.me-central-1 \
-     3
-6. Create new tablespace:
+     5
+6. Create new tablespace (RF=5 with leader preference in ME):
    CREATE TABLESPACE me_space WITH (
-     replica_placement = '{"num_replicas":3, "placement_blocks":[
-       {"cloud":"onprem","region":"me","zone":"me-central-1","min_num_replicas":3}
+     replica_placement = '{"num_replicas":5, "placement_blocks":[
+       {"cloud":"onprem","region":"me","zone":"me-central-1","min_num_replicas":3,
+        "leader_preference":1},
+       {"cloud":"onprem","region":"americas","zone":"us-east-1","min_num_replicas":1},
+       {"cloud":"onprem","region":"eu","zone":"eu-west-1","min_num_replicas":1}
      ]}'
    );
+   Note: With 4 regions, you choose which 2 remote regions get follower replicas
+   (or increase RF to 7 for a copy in every region).
 7. Create partitions for ME countries:
    CREATE TABLE alerts_ae PARTITION OF alerts FOR VALUES IN ('AE') TABLESPACE me_space;
    CREATE TABLE alerts_sa PARTITION OF alerts FOR VALUES IN ('SA') TABLESPACE me_space;
+8. Update existing tablespaces if you want them to place a follower in ME.
 ```
 
 ---
 
-## 13. Gotchas and Complexities
+## 14. Gotchas and Complexities
 
 ### 1. Primary Key Must Include the Partition Column
 
@@ -800,72 +1025,63 @@ CREATE TABLE alerts (
 ) PARTITION BY LIST (country_code);
 ```
 
-**Why**: PostgreSQL (and YugabyteDB) requires the partition key to be part of the primary key so it can route queries to the correct partition. This means every query that looks up by `id` must also include `country_code`:
+Every query that looks up by `id` must also include `country_code`:
 
 ```sql
--- SLOW (scans all partitions — doesn't know which country):
+-- SLOW (scans all partitions):
 SELECT * FROM alerts WHERE id = 'some-uuid';
 
 -- FAST (goes directly to the correct partition):
 SELECT * FROM alerts WHERE country_code = 'US' AND id = 'some-uuid';
 ```
 
-**Impact on your app**: Every API endpoint and query must include `country_code`. Design your API to always pass the country context.
+### 2. Foreign Keys Across Partitioned Tables Not Supported
 
-### 2. Cross-Region JOINs Are Slow
+See Section 7 for full details. The relationship exists in the data model — only the automatic database constraint is missing. Enforced in application code.
+
+### 3. Partition Pruning Requires the Partition Key in the Query
 
 ```sql
--- This JOIN crosses regions if the operator and alert are in different countries:
-SELECT a.*, o.name
+-- GOOD: Partition pruning — only scans alerts_us
+SELECT * FROM alerts WHERE country_code = 'US' AND status = 'active';
+
+-- BAD: No partition pruning — scans ALL 9 partitions across ALL regions
+SELECT * FROM alerts WHERE status = 'active';
+
+-- CRITICAL: Design your application to always pass country_code in queries.
+```
+
+### 4. Cross-Region JOINs Are Slow (Without Follower Reads)
+
+```sql
+-- If escalations were NOT in global_space, this could cross regions:
+SELECT a.*, e.priority
 FROM alerts a
-JOIN operators o ON a.operator_id = o.id
+JOIN alert_tags at ON a.id = at.alert_id AND a.country_code = at.country_code
+JOIN escalations e ON at.tag_id = e.tag_id
 WHERE a.country_code = 'US';
 
--- If the operators table is NOT geo-partitioned, its data could be on any tserver.
--- If it IS geo-partitioned, the operator might be in EU but the alert in US.
-
--- Best practice: denormalize or partition both tables by the same key.
+-- Solution: escalations is in global_space (replica in every region)
+-- so this JOIN is always local.
 ```
 
-**Mitigation**: Either partition all related tables by the same `country_code`, or denormalize (store operator name directly in the alerts table).
-
-### 3. Foreign Keys Across Partitions Are Not Supported
+### 5. Follower Reads Require Staleness Tolerance
 
 ```sql
--- THIS DOES NOT WORK in YugabyteDB with partitioned tables:
-CREATE TABLE alert_actions (
-  ...
-  alert_id UUID REFERENCES alerts(id),  -- ← FAILS
-  ...
-) PARTITION BY LIST (country_code);
+-- Follower reads are NOT enabled by default. Must opt-in per session:
+SET yb_read_from_followers = true;
+SET yb_follower_read_staleness_ms = 5000;  -- accept up to 5 seconds stale
 
--- REASON: Foreign keys cannot reference partitioned tables in YB.
+-- Without these settings, cross-region reads go to the leader (~300ms)
+-- With these settings, cross-region reads use local follower (~2ms, up to 5s stale)
 ```
 
-**Mitigation**: Enforce referential integrity in the application layer, or use the same `(country_code, id)` composite key pattern consistently so both tables are co-located.
+For the monitoring dashboard (refreshes every 5 seconds), 5-second staleness is acceptable. For operations where the operator needs the absolute latest state (e.g., "was this alert just acknowledged?"), use strong reads.
 
-### 4. Schema Changes Must Account for Partitions
-
-```sql
--- Adding a column to a partitioned table adds it to ALL partitions:
-ALTER TABLE alerts ADD COLUMN priority INTEGER DEFAULT 0;
--- This works — applies to all partitions automatically.
-
--- But adding a NEW partition after schema changes requires the new schema:
-CREATE TABLE alerts_mx PARTITION OF alerts FOR VALUES IN ('MX') TABLESPACE americas_space;
--- This inherits the current schema including the new column. OK.
-
--- GOTCHA: If you ALTER a partition directly (not the parent), other partitions
--- won't get the change. Always ALTER the parent table.
-```
-
-### 5. Network Connectivity Between K8s Clusters
+### 6. Network Connectivity Between K8s Clusters
 
 ```
 All tservers and masters must be able to reach each other directly.
-
-Americas TServer-1 (10.0.1.5:9100) ◄──► EU TServer-4 (10.0.2.8:9100)
-Americas TServer-1 (10.0.1.5:9100) ◄──► APAC TServer-7 (10.0.3.2:9100)
 
 Required ports:
   7100: Master RPC
@@ -875,119 +1091,114 @@ This requires:
   - VPN tunnel or dedicated link between datacenters
   - Routable pod IPs across clusters (or host-network mode)
   - Firewall rules allowing the above ports
-  - Low enough latency for Raft heartbeats (< 5 seconds)
-
-This is often the HARDEST part of the setup — not YugabyteDB
-configuration, but the network infrastructure between regions.
-```
-
-### 6. Clock Synchronization
-
-```
-YugabyteDB uses hybrid logical clocks (HLC) for transaction ordering.
-Clocks across regions MUST be synchronized within a bounded skew.
-
-Requirements:
-  - NTP or chrony configured on all nodes
+  - NTP sync across all nodes (for hybrid logical clocks)
   - Max clock skew: default 500ms (configurable via --max_clock_skew_usec)
-  - If clocks drift beyond this, YB will reject transactions
-
-In practice:
-  - On-prem: ensure NTP is configured and monitored
-  - Cloud: usually handled automatically
-  - Monitor with: yb-admin get_universe_config (check clock skew warnings)
 ```
 
-### 7. Partition Pruning Requires the Partition Key in the Query
+### 7. Schema Changes Must Account for Partitions
 
 ```sql
--- GOOD: Partition pruning — only scans alerts_us
-SELECT * FROM alerts WHERE country_code = 'US' AND status = 'active';
+-- Adding a column to a partitioned table applies to ALL partitions:
+ALTER TABLE alerts ADD COLUMN priority INTEGER DEFAULT 0;
+-- Works — all partitions inherit the change.
 
--- BAD: No partition pruning — scans ALL 9 partitions across ALL regions
-SELECT * FROM alerts WHERE status = 'active';
-
--- BAD: No partition pruning — scans ALL partitions
-SELECT * FROM alerts WHERE id = 'some-uuid';
-
--- GOOD: Pruning works — scans only alerts_us
-SELECT * FROM alerts WHERE country_code = 'US' AND id = 'some-uuid';
+-- GOTCHA: Always ALTER the parent table, never individual partitions directly.
 ```
 
-**Impact**: Every query on a partitioned table should include `country_code` in the WHERE clause. Without it, the query scans all partitions across all regions (extremely slow at scale). Design your application to always pass the country context.
+### 8. Storage Growth with RF=5
 
-### 8. Unpartitioned Data in a Geo-Distributed Cluster
+RF=5 uses 67% more storage than RF=3. At 30,000 alerts per 30 seconds:
 
-Tables without geo-partitioning get hash-distributed across ALL tservers in ALL regions:
+```
+Per day:   432 GB
+Per month: ~13 TB
+Per year:  ~156 TB
 
-```sql
-CREATE TABLE system_config (key TEXT PRIMARY KEY, value JSONB);
--- Tablets for this table will be spread across Americas, EU, APAC
-
--- Reading this table from any region might hit a cross-region tablet
--- For small, rarely-updated tables: this is fine
--- For large, frequently-accessed tables: consider partitioning or
--- using a single-region tablespace
+A data retention strategy is essential. See Section 11.
 ```
 
 ### 9. Tablet Splitting Under Load
 
-As data grows, YugabyteDB automatically splits tablets when they exceed a size threshold (default: 10 GB). With geo-partitioning, new tablets from a split inherit the tablespace placement — they stay in the same region. This is automatic and generally safe, but be aware:
+As data grows, YugabyteDB automatically splits tablets when they exceed a size threshold (default: 10 GB). Split tablets inherit the tablespace placement — they stay in the correct region. Be aware:
 
 - Tablet splits cause brief pauses (~100ms) during the split operation
-- More tablets = more Raft groups = more memory overhead per tserver
+- More tablets = more Raft groups = more memory overhead per tserver (with RF=5, each tablet has 5 Raft group members)
 - Monitor tablet count: `yb-admin list_tablets <table_name>`
 
 ### 10. Monitoring and Alerting (Meta)
 
-Your monitoring system needs to monitor itself. Key YugabyteDB metrics to track:
+Key YugabyteDB metrics to track:
 
 ```
 Cluster health:
-  - yb-admin list_all_tablet_servers (all tservers healthy?)
-  - yb-admin get_universe_config (placement config correct?)
+  - yb-admin list_all_tablet_servers (all 9 tservers healthy?)
+  - yb-admin get_universe_config (RF=5 placement correct?)
 
 Per-tserver:
-  - Tablet count and leader count
-  - RPC latency (p99)
+  - Tablet count and leader count (leaders should match leader_preference)
+  - RPC latency (p99) — watch for cross-region spikes
   - WAL write latency
   - RocksDB compaction pending bytes
 
 Per-table:
   - Read/write latency (p50, p99)
   - Rows read/written per second
-  - Tablet count
+  - Tablet count per partition
 
 Cluster-wide:
-  - Cross-region RPC count (should be near zero with geo-partitioning)
+  - Cross-region RPC count (should be ~2x write rate for async replication)
   - Clock skew between regions
   - Under-replicated tablets (should be zero)
+  - Follower lag (time behind leader) — affects follower read staleness
 ```
 
 ---
 
-## 14. Architecture Decision Summary
+## 15. Latency Reference
 
-### Final Comparison
+All latency numbers are based on YugabyteDB published benchmarks for local operations and physics (speed of light in fiber) for cross-region hops. Actual numbers depend on hardware, network, and load.
 
-| | Option A | Option B (Selected) | Option C | Option D |
+| Operation | Estimated | Range | Source |
+|---|---|---|---|
+| Local read/write | ~2ms | 1-5ms p50, 5-20ms p99 | YB benchmarks (SSD, low load) |
+| Cross-region one-way | ~80-150ms | 60-200ms | Physics + network overhead |
+| Cross-region round-trip | ~160-300ms | 120-400ms | 2× one-way |
+| Follower read (any region) | ~2ms | 1-5ms | Same as local (replica is local) |
+| Global table write | ~150ms | 80-200ms | Cross-region Raft (RF=3 across regions) |
+| Global table read | ~2ms | 1-5ms | Local replica in every region |
+
+**Measure your actual latency** before committing to the architecture:
+
+```bash
+# Network latency between DCs
+ping -c 100 <other-dc-ip>
+
+# After deploying, measure actual query latency
+ysqlsh -c "\timing" -c "INSERT INTO alerts (country_code, alert_data) VALUES ('US', '{\"test\":true}');"
+```
+
+---
+
+## 16. Architecture Decision Summary
+
+| | Option A | Option B | Option C (Selected) | Option D |
 |---|---|---|---|---|
-| | RF=3 cross-region | RF=3 local + geo-partition | RF=3 + read replicas | RF=5 cross-region |
-| **Write latency** | ~150ms | **~2ms** | ~2ms | ~150ms |
-| **Local read** | ~2ms (follower) / ~150ms (strong) | **~2ms** | ~2ms | ~2ms (follower) / ~150ms (strong) |
-| **Cross-region read** | ~2ms (follower) / ~150ms (strong) | ~300ms | ~2ms (from replica) | ~2ms (follower) / ~150ms (strong) |
-| **At 10k writes/sec** | 1,500 connections | **20 connections** | 20 connections | 1,500 connections |
-| **Storage** | 3x | **3x** | 3x + replica copies | 5x |
-| **Cross-region bandwidth** | ~20 MB/sec constant | **~0 (only off-hours)** | ~20 MB/sec (replica sync) | ~33 MB/sec constant |
-| **Survives region failure** | Yes (1 region) | No (data in 1 region) | Yes (read replicas have copies) | Yes (2 regions) |
-| **Complexity** | Simple | **Medium** | High | Simple |
-| **Off-hours support** | Fast | Slower (~300ms) | Fast | Fast |
+| | RF=3 cross-region | RF=3 local + partition | RF=5 local + partition | RF=5 cross-region |
+| **Write latency** | ~150ms | ~2ms | **~2ms** | ~150ms |
+| **Local read** | ~2ms (follower) | ~2ms | **~2ms** | ~2ms (follower) |
+| **Cross-region read** | ~2ms (follower) | ~300ms | **~2ms (follower)** | ~2ms (follower) |
+| **At 1k writes/sec** | 150 connections | 1 connection | **1 connection** | 150 connections |
+| **Storage** | 3x | 3x | **5x** | 5x |
+| **Cross-region bandwidth** | ~10 MB/sec constant | ~0 | **~2 MB/sec (async)** | ~10 MB/sec constant |
+| **Survives region failure** | Yes | No | **Yes (data safe)** | Yes |
+| **Off-hours support** | Fast | Slow (~300ms) | **Fast (~2ms follower)** | Fast |
+| **Global tables** | N/A | N/A | **global_space (RF=3)** | N/A |
 
-### Why Option B for the Monitoring System
+### Why Option C for the Monitoring System
 
-1. **10,000 alerts/sec demands local writes** — cross-region Raft at 150ms is impractical at this volume
-2. **Alerts are country-specific 90% of the time** — optimizing for the common case (local operations) makes sense
-3. **Off-hours cross-country support at 300ms is acceptable** — operators won't notice the difference when clicking through a dashboard
-4. **Medium complexity is manageable** — the main overhead is writing SQL partitions per table, which is straightforward and well-documented
-5. **RF=3 within a region provides fault tolerance** — any single tserver in a region can go down without data loss or downtime
-6. **Can add read replicas later (Option C)** if cross-region read latency becomes a measured problem
+1. **~2ms writes via local Raft majority** — 3 of 5 replicas are local, so writes never wait for cross-region acks
+2. **~2ms cross-region reads via follower replicas** — every region has a copy of every partition, enabling fast off-hours dashboard access
+3. **Region failure tolerance** — if Americas goes down, US/CA/BR data has copies in EU and APAC (reads continue, writes pause until recovery)
+4. **Global tables for shared data** — tags, teams, escalations are replicated to all regions with no duplicates
+5. **Scales with volume growth** — at 1,000 alerts/sec the system is lightly loaded; can handle 10-100x growth before needing more tservers
+6. **Storage overhead is acceptable** — 5x vs 3x is 67% more storage, but disk is cheap compared to the operational benefit of fast reads everywhere and region failure tolerance
